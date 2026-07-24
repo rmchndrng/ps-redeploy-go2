@@ -1,0 +1,12 @@
+{
+  "port": 8080,
+  "modes": {
+    "prod": {
+      "build": "go build -o /tmp/server.new .",
+      "swap": "/app/server",
+      "start": "/app/server",
+      "stop": "pkill -TERM -f '/app/server'",
+      "health": "GET /health"
+    }
+  }
+}
