@@ -1,0 +1,69 @@
+# === Section A: customer's build (greenfield — no original Dockerfile) ===
+# Using official Go image with full toolchain (required for in-pod rebuilds).
+FROM golang:1.23-bookworm
+
+WORKDIR /app
+COPY go.mod go.sum* ./
+RUN go mod download
+COPY . .
+RUN go build -o server .
+EXPOSE 8080
+
+# === Section B: Platform Smith tooling layered on top ===
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        curl ca-certificates git \
+    && rm -rf /var/lib/apt/lists/*
+COPY .platform-smith/bins/platform-smith-runtime /usr/local/bin/platform-smith-runtime
+COPY .platform-smith/bins/ps-git-credential-helper /usr/local/bin/ps-git-credential-helper
+RUN chmod +x /usr/local/bin/platform-smith-runtime /usr/local/bin/ps-git-credential-helper
+
+RUN mkdir -p /var/run/platform-smith /workspace && \
+    chmod 1777 /var/run/platform-smith /workspace
+
+COPY .platform-smith/runbook.md /opt/platform-smith/runbook.md
+COPY .platform-smith/run.json /opt/platform-smith/run.json
+
+# Platform user: all Platform Smith processes run as psruntime (non-root).
+# Debian-family base ships useradd; install sudo + passwd + bash for NOPASSWD
+# sudo and the Claude CLI installer (pipes to bash).
+RUN apt-get update && apt-get install -y --no-install-recommends sudo passwd bash && \
+    rm -rf /var/lib/apt/lists/* && \
+    useradd -m -s /bin/sh psruntime && \
+    echo "psruntime ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/psruntime && \
+    chmod 0440 /etc/sudoers.d/psruntime && \
+    chown -R psruntime:psruntime /workspace /var/run/platform-smith /opt/platform-smith
+
+# Make /app writable by psruntime: the in-pod atomic swap needs write permission
+# on the target directory to rename the new binary into place.
+RUN chown -R psruntime:psruntime /app
+
+# PREPEND Go toolchain bin to PATH so `go build` in run.json resolves for psruntime.
+# GIT_TERMINAL_PROMPT + GIT_ASKPASS prevent git from blocking on TTY prompts.
+ENV HOME=/home/psruntime
+ENV PATH=/usr/local/go/bin:/home/psruntime/.local/bin:/usr/local/bin:/usr/bin:/bin
+ENV GIT_TERMINAL_PROMPT=0
+ENV GIT_ASKPASS=/bin/false
+
+USER psruntime
+RUN curl -fsSL https://claude.ai/install.sh | bash
+
+# Codex (2nd coding agent), pinned 0.139.0 to match ps-api's projectCodexRow
+# (the exec --json schema drifts between releases). Static musl binary →
+# psruntime ~/.local/bin (already first on PATH); needs curl + tar.
+RUN set -eux; \
+    case "$(uname -m)" in x86_64) t=x86_64-unknown-linux-musl ;; aarch64|arm64) t=aarch64-unknown-linux-musl ;; *) echo "unsupported codex arch: $(uname -m)" >&2; exit 1 ;; esac; \
+    curl -fsSL "https://github.com/openai/codex/releases/download/rust-v0.139.0/codex-$t.tar.gz" -o /tmp/cx.tgz; \
+    tar -xzf /tmp/cx.tgz -C /tmp; \
+    install -m 0755 "$(find /tmp -type f -name 'codex*' | head -n1)" "$HOME/.local/bin/codex"; \
+    rm -f /tmp/cx.tgz; codex --version
+
+RUN git config --global credential.helper "!ps-git-credential-helper" && \
+    git config --global credential.useHttpPath true
+
+USER root
+
+# === Section C: ENTRYPOINT (Platform Smith) + service CMD ===
+USER psruntime
+ENTRYPOINT ["/usr/local/bin/platform-smith-runtime"]
+CMD ["/app/server"]
